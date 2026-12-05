@@ -30,16 +30,11 @@ import (
 // pick-port-then-bind TOCTOU window), so the address is immediately
 // connectable. Closing the returned Manager tears the listener down.
 func StartLocal(opts Options) (*Manager, string, error) {
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	pc, ln, err := bindLocal()
 	if err != nil {
-		return nil, "", fmt.Errorf("multidns: bind udp: %w", err)
+		return nil, "", err
 	}
 	addr := pc.LocalAddr().String()
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		_ = pc.Close()
-		return nil, "", fmt.Errorf("multidns: bind tcp on %s: %w", addr, err)
-	}
 
 	mgr := New(opts)
 	handler := dns.HandlerFunc(makeLocalHandler(mgr))
@@ -82,6 +77,46 @@ func StartLocal(opts Options) (*Manager, string, error) {
 	}()
 
 	return mgr, addr, nil
+}
+
+// localPortAttempts bounds the search for a port that is free for both UDP
+// and TCP.
+const localPortAttempts = 16
+
+// The binds bindLocal makes, replaced in tests.
+var (
+	listenLocalUDP = func() (net.PacketConn, error) { return net.ListenPacket("udp", "127.0.0.1:0") }
+	listenLocalTCP = func(addr string) (net.Listener, error) { return net.Listen("tcp", addr) }
+)
+
+// bindLocal binds UDP and TCP on one free 127.0.0.1 port. The OS picks a free
+// UDP port, but the same number can still be taken for TCP: by another
+// program, or on Windows by a TCP range reserved for Hyper-V or WinNAT, which
+// refuses the bind with WSAEACCES. Such a port is skipped and another one
+// tried. The refused UDP sockets stay open until the search ends, so the OS
+// cannot hand the same port back.
+func bindLocal() (net.PacketConn, net.Listener, error) {
+	var refused []net.PacketConn
+	defer func() {
+		for _, pc := range refused {
+			_ = pc.Close()
+		}
+	}()
+	var lastErr error
+	for range localPortAttempts {
+		pc, err := listenLocalUDP()
+		if err != nil {
+			return nil, nil, fmt.Errorf("multidns: bind udp: %w", err)
+		}
+		addr := pc.LocalAddr().String()
+		ln, err := listenLocalTCP(addr)
+		if err == nil {
+			return pc, ln, nil
+		}
+		refused = append(refused, pc)
+		lastErr = fmt.Errorf("multidns: bind tcp on %s: %w", addr, err)
+	}
+	return nil, nil, fmt.Errorf("%w (no port free for both udp and tcp in %d tries)", lastErr, localPortAttempts)
 }
 
 // localListener owns the dns.Server pair StartLocal stood up, plus the
