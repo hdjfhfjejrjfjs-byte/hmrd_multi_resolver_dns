@@ -25,12 +25,68 @@ impl LocalListener {
     }
 }
 
+/// Maximum attempts to find a 127.0.0.1 port that is free for both UDP and TCP.
+const LOCAL_PORT_ATTEMPTS: usize = 16;
+
+/// Binds UDP and TCP on the same free `127.0.0.1` port.
+///
+/// The OS picks a free UDP port, but the same port number can still be refused for TCP
+/// (e.g. held by another process or inside a Windows Hyper-V/WinNAT excluded TCP range).
+/// Refused UDP sockets are kept open until the search finishes so the OS cannot hand the
+/// same port back (`0309b48` parity).
+async fn bind_local_with<FUdp, FutUdp, FTcp, FutTcp>(
+    mut listen_udp: FUdp,
+    mut listen_tcp: FTcp,
+) -> Result<(UdpSocket, TcpListener, SocketAddr), MultiDnsError>
+where
+    FUdp: FnMut() -> FutUdp,
+    FutUdp: std::future::Future<Output = std::io::Result<UdpSocket>>,
+    FTcp: FnMut(SocketAddr) -> FutTcp,
+    FutTcp: std::future::Future<Output = std::io::Result<TcpListener>>,
+{
+    let mut refused: Vec<UdpSocket> = Vec::new();
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..LOCAL_PORT_ATTEMPTS {
+        let udp = listen_udp().await.map_err(|e| {
+            MultiDnsError::Io(std::io::Error::new(
+                e.kind(),
+                format!("multidns: bind udp: {e}"),
+            ))
+        })?;
+        let addr = udp.local_addr()?;
+        match listen_tcp(addr).await {
+            Ok(tcp) => {
+                drop(refused);
+                return Ok((udp, tcp, addr));
+            }
+            Err(e) => {
+                refused.push(udp);
+                last_err = Some(std::io::Error::new(
+                    e.kind(),
+                    format!("multidns: bind tcp on {addr}: {e}"),
+                ));
+            }
+        }
+    }
+    drop(refused);
+    let err = last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AddrInUse, "multidns: bind tcp failed")
+    });
+    Err(MultiDnsError::Io(std::io::Error::new(
+        err.kind(),
+        format!("{err} (no port free for both udp and tcp in {LOCAL_PORT_ATTEMPTS} tries)"),
+    )))
+}
+
 pub(crate) async fn bind_local_listener(
     mgr: &Arc<Manager>,
 ) -> Result<LocalListener, MultiDnsError> {
-    let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
-    let addr = udp.local_addr()?;
-    let tcp = TcpListener::bind(addr).await?;
+    let (udp, tcp, addr) = bind_local_with(
+        || UdpSocket::bind("127.0.0.1:0"),
+        TcpListener::bind,
+    )
+    .await?;
+    let udp = Arc::new(udp);
     let cancel = CancelToken::new();
 
     spawn_udp_relay_loop(udp, mgr.clone(), cancel.clone());
@@ -204,5 +260,80 @@ impl Server {
         if !self.stopped.swap(true, Ordering::AcqRel) {
             self.cancel.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn bind_local_skips_ports_refused_for_tcp() {
+        let refused = Arc::new(Mutex::new(Vec::<SocketAddr>::new()));
+        let refused_cl = refused.clone();
+        let (_udp, _tcp, addr) = bind_local_with(
+            || UdpSocket::bind("127.0.0.1:0"),
+            move |candidate| {
+                let refused_inner = refused_cl.clone();
+                async move {
+                    let should_refuse = {
+                        let mut guard = refused_inner.lock().unwrap();
+                        if guard.len() < 3 {
+                            guard.push(candidate);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_refuse {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "bind: forbidden by its access permissions",
+                        ))
+                    } else {
+                        TcpListener::bind(candidate).await
+                    }
+                }
+            },
+        )
+        .await
+        .expect("should bind after skipping 3 refused TCP ports");
+
+        let refused_list = refused.lock().unwrap().clone();
+        assert_eq!(refused_list.len(), 3);
+        let mut seen = HashSet::new();
+        seen.insert(addr);
+        for r in refused_list {
+            assert!(seen.insert(r), "port {r} was retried while still held");
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_local_fails_after_attempt_limit() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_cl = attempts.clone();
+        let err = bind_local_with(
+            || UdpSocket::bind("127.0.0.1:0"),
+            move |_| {
+                let a = attempts_cl.clone();
+                async move {
+                    a.fetch_add(1, Ordering::Relaxed);
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "WSAEACCES",
+                    ))
+                }
+            },
+        )
+        .await
+        .expect_err("should fail when all 16 ports are refused");
+
+        assert_eq!(attempts.load(Ordering::Relaxed), LOCAL_PORT_ATTEMPTS);
+        assert!(
+            err.to_string().contains("16 tries"),
+            "unexpected error: {err}"
+        );
     }
 }
